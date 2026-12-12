@@ -55,7 +55,7 @@ def _resolve_max_workers() -> int:
     """Helper for getting the maximum number of workers available to the `FusedCodecPipeline`"""
     import os as _os
 
-    default = _os.cpu_count() or 1
+    default = getattr(_os, "process_cpu_count", _os.cpu_count)() or 1
     cfg = config.get("codec_pipeline.max_workers", default=None)
     if cfg is None:
         return default

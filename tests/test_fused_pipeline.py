@@ -419,11 +419,29 @@ def test_resolve_max_workers_warns_and_falls_back_on_invalid_config() -> None:
     import zarr.core.codec_pipeline as cp_mod
     from zarr.errors import ZarrUserWarning
 
-    default = os.cpu_count() or 1
+    default = getattr(os, "process_cpu_count", os.cpu_count)() or 1
     with zarr_config.set({"codec_pipeline.max_workers": "fast"}):
         with pytest.warns(ZarrUserWarning, match="max_workers"):
             result = cp_mod._resolve_max_workers()
     assert result == default
+
+
+def test_resolve_max_workers_prefers_process_cpu_count() -> None:
+    """`os.cpu_count()` ignores CPU affinity masks and cgroup quotas, so a
+    process pinned to fewer cores still starts one worker per machine core.
+    `os.process_cpu_count()` (3.13+) respects the affinity mask, so the default
+    must use it whenever it exists.
+    """
+    import os
+
+    import zarr.core.codec_pipeline as cp_mod
+
+    with (
+        zarr_config.set({"codec_pipeline.max_workers": None}),
+        patch.object(os, "cpu_count", return_value=16),
+        patch.object(os, "process_cpu_count", return_value=3, create=True),
+    ):
+        assert cp_mod._resolve_max_workers() == 3
 
 
 async def test_encode_and_write_as_completed_cancels_stray_writes_on_failure() -> None:
