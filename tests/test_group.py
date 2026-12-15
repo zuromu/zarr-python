@@ -51,6 +51,7 @@ from zarr.errors import (
     GroupNotFoundError,
     MetadataValidationError,
     NodeTypeValidationError,
+    UnknownCodecError,
     ZarrUserWarning,
 )
 from zarr.storage import LocalStore, MemoryStore, StorePath, ZipStore
@@ -751,6 +752,41 @@ def test_group_child_iterators(store: Store, zarr_format: ZarrFormat, consolidat
     assert sorted(group.arrays(), key=operator.itemgetter(0)) == expected_arrays
     assert sorted(group.array_keys()) == expected_array_keys
     assert sorted(group.array_values(), key=lambda x: x.name) == expected_array_values
+
+
+def test_group_name_listing_with_unavailable_codec(store: Store, zarr_format: ZarrFormat) -> None:
+    """
+    Test that name listing works when a sibling array's codec is not installed.
+    """
+    if not store.supports_listing:
+        pytest.skip("store does not support listing")
+    if isinstance(store, ZipStore):
+        pytest.skip("ZipStore cannot replace an existing metadata document")
+
+    group = Group.from_store(store, zarr_format=zarr_format)
+    group.create_array("readable", shape=(1,), dtype="i4", fill_value=7)
+    group.create_array("plugin_array", shape=(1,), dtype="i4")
+    group.create_group("subgroup")
+
+    # make the codec of one array unavailable by editing its metadata document
+    key = "plugin_array/" + (".zarray" if zarr_format == 2 else "zarr.json")
+    prototype = default_buffer_prototype()
+    metadata = json.loads(sync(store.get(key, prototype=prototype)).to_bytes())
+    if zarr_format == 2:
+        metadata["compressor"] = {"id": "example.uninstalled"}
+    else:
+        metadata["codecs"].append({"name": "example.uninstalled", "configuration": {}})
+    sync(store.set(key, prototype.buffer.from_bytes(json.dumps(metadata).encode())))
+
+    assert sorted(group.keys()) == ["plugin_array", "readable", "subgroup"]
+    assert sorted(group.array_keys()) == ["plugin_array", "readable"]
+    assert sorted(group.group_keys()) == ["subgroup"]
+
+    # opening the array itself still reports the missing codec
+    with pytest.raises(UnknownCodecError):
+        group["plugin_array"]
+    with pytest.raises(UnknownCodecError):
+        list(group.arrays())
 
 
 def test_group_update_attributes(store: Store, zarr_format: ZarrFormat) -> None:

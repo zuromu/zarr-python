@@ -1497,16 +1497,40 @@ class AsyncGroup:
                         new_depth = max_depth - 1
                     yield from obj._members_consolidated(new_depth, prefix=key)
 
+    async def _member_kinds(self) -> AsyncGenerator[tuple[str, NodeType], None]:
+        """Iterate over member names and their node kind.
+
+        Unlike ``members``, this only reads the metadata document of each member
+        and never builds the member, so members that cannot be opened (for
+        example an array whose codec is not installed) are still listed.
+        """
+        if self.metadata.consolidated_metadata is not None:
+            for name, metadata in self.metadata.consolidated_metadata.metadata.items():
+                kind: NodeType = (
+                    "array" if isinstance(metadata, ArrayV2Metadata | ArrayV3Metadata) else "group"
+                )
+                yield name, kind
+            return
+
+        if not self.store_path.store.supports_listing:
+            msg = (
+                f"The store associated with this group ({type(self.store_path.store)}) "
+                "does not support listing, "
+                "specifically via the `list_dir` method. "
+                "This function requires a store that supports listing."
+            )
+
+            raise ValueError(msg)
+        skip_keys = _member_skip_keys(self.metadata.zarr_format)
+        semaphore = asyncio.Semaphore(config.get("async.concurrency"))
+
+        async for name, kind in _iter_member_kinds(self, skip_keys=skip_keys, semaphore=semaphore):
+            yield name, kind
+
     async def _members(
         self, max_depth: int | None, *, use_consolidated_for_children: bool = True
     ) -> AsyncGenerator[tuple[str, AnyAsyncArray | AsyncGroup], None]:
-        skip_keys: tuple[str, ...]
-        if self.metadata.zarr_format == 2:
-            skip_keys = (".zattrs", ".zgroup", ".zarray", ".zmetadata")
-        elif self.metadata.zarr_format == 3:
-            skip_keys = ("zarr.json",)
-        else:
-            raise ValueError(f"Unknown Zarr format: {self.metadata.zarr_format}")
+        skip_keys = _member_skip_keys(self.metadata.zarr_format)
 
         if self.metadata.consolidated_metadata is not None:
             members = self._members_consolidated(max_depth=max_depth)
@@ -1612,7 +1636,7 @@ class AsyncGroup:
 
     async def keys(self) -> AsyncGenerator[str, None]:
         """Iterate over member names."""
-        async for key, _ in self.members():
+        async for key, _ in self._member_kinds():
             yield key
 
     async def contains(self, member: str) -> bool:
@@ -1643,8 +1667,9 @@ class AsyncGroup:
 
     async def group_keys(self) -> AsyncGenerator[str, None]:
         """Iterate over group names."""
-        async for key, _ in self.groups():
-            yield key
+        async for key, kind in self._member_kinds():
+            if kind == "group":
+                yield key
 
     async def group_values(self) -> AsyncGenerator[AsyncGroup, None]:
         """Iterate over group values."""
@@ -1661,8 +1686,9 @@ class AsyncGroup:
 
     async def array_keys(self) -> AsyncGenerator[str, None]:
         """Iterate over array names."""
-        async for key, _ in self.arrays():
-            yield key
+        async for key, kind in self._member_kinds():
+            if kind == "array":
+                yield key
 
     async def array_values(
         self,
@@ -2521,8 +2547,7 @@ class Group(SyncMixin):
         >>> list(group.group_keys())
         ['subgroup']
         """
-        for name, _ in self.groups():
-            yield name
+        yield from self._sync_iter(self._async_group.group_keys())
 
     def group_values(self) -> Generator[Group, None]:
         """Return an iterator over group members.
@@ -2564,8 +2589,7 @@ class Group(SyncMixin):
         ['subarray']
         """
 
-        for name, _ in self.arrays():
-            yield name
+        yield from self._sync_iter(self._async_group.array_keys())
 
     def array_values(self) -> Generator[AnyArray, None]:
         """Return an iterator over group members.
@@ -3583,6 +3607,99 @@ async def _getitem_semaphore(
             return await node.getitem(key)
     else:
         return await node.getitem(key)
+
+
+def _member_skip_keys(zarr_format: ZarrFormat) -> tuple[str, ...]:
+    """Return the keys in a group's listing that are never member names."""
+    if zarr_format == 2:
+        return (".zattrs", ".zgroup", ".zarray", ".zmetadata")
+    elif zarr_format == 3:
+        return ("zarr.json",)
+    else:
+        raise ValueError(f"Unknown Zarr format: {zarr_format}")
+
+
+async def _get_member_kind(store: Store, path: str, zarr_format: ZarrFormat) -> NodeType:
+    """Return the kind of node stored at a path, reading only its metadata.
+
+    The node is not built, so this works for arrays whose codec implementations
+    are not available.
+    """
+    match zarr_format:
+        case 2:
+            zarray_bytes, zgroup_bytes = await asyncio.gather(
+                store.get(_join_paths([path, ZARRAY_JSON]), prototype=default_buffer_prototype()),
+                store.get(_join_paths([path, ZGROUP_JSON]), prototype=default_buffer_prototype()),
+            )
+            if zarray_bytes is not None:
+                return "array"
+            if zgroup_bytes is not None:
+                return "group"
+            raise FileNotFoundError(path)
+        case 3:
+            zarr_json_bytes = await store.get(
+                _join_paths([path, ZARR_JSON]), prototype=default_buffer_prototype()
+            )
+            if zarr_json_bytes is None:
+                raise FileNotFoundError(path)
+            return parse_node_type(buffer_to_json_object(zarr_json_bytes).get("node_type"))
+        case _:
+            raise ValueError(f"Unknown Zarr format: {zarr_format}")
+
+
+async def _iter_member_kinds(
+    node: AsyncGroup,
+    skip_keys: tuple[str, ...],
+    semaphore: asyncio.Semaphore | None,
+) -> AsyncGenerator[tuple[str, NodeType], None]:
+    """
+    Iterate over the names of the members of a group, and their node kinds.
+
+    Parameters
+    ----------
+    node : AsyncGroup
+        The group to traverse.
+    skip_keys : tuple[str, ...]
+        A tuple of keys to skip when iterating over the possible members of the group.
+    semaphore : asyncio.Semaphore | None
+        An optional semaphore to use for concurrency control.
+
+    Yields
+    ------
+    tuple[str, NodeType]
+    """
+
+    zarr_format = node.metadata.zarr_format
+
+    async def get_kind(key: str) -> tuple[str, NodeType | None]:
+        path = _join_paths([node.path, key])
+        try:
+            if semaphore is not None:
+                async with semaphore:
+                    kind = await _get_member_kind(node.store, path, zarr_format)
+            else:
+                kind = await _get_member_kind(node.store, path, zarr_format)
+        except FileNotFoundError:
+            # a key in the listing that has no node metadata is not a member of
+            # the hierarchy, just like the KeyError case in `_iter_members`.
+            return key, None
+        return key, kind
+
+    keys = [key async for key in node.store.list_dir(node.path)]
+    keys_filtered = tuple(filter(lambda v: v not in skip_keys, keys))
+
+    node_tasks = tuple(asyncio.create_task(get_kind(key), name=key) for key in keys_filtered)
+
+    for fetched_kind_coro in asyncio.as_completed(node_tasks):
+        name, kind = await fetched_kind_coro
+        if kind is None:
+            warnings.warn(
+                f"Object at {name} is not recognized as a component of a Zarr hierarchy.",
+                ZarrUserWarning,
+                stacklevel=1,
+            )
+            continue
+        yield name, kind
 
 
 async def _iter_members(
